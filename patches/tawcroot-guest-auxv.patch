@@ -1,0 +1,155 @@
+diff --git a/tawcroot/include/loader_exec.h b/tawcroot/include/loader_exec.h
+index 6011c7d..f09d17d 100644
+--- a/tawcroot/include/loader_exec.h
++++ b/tawcroot/include/loader_exec.h
+@@ -64,6 +64,8 @@ void tawcroot_loader_set_host_auxv(uint64_t hwcap, uint64_t hwcap2,
+ /* AT_PAGESZ as stashed above (4096 until then). */
+ size_t tawcroot_host_page_size(void);
+ 
++const void *tawcroot_loader_guest_auxv(size_t *size);
++
+ /* Arguments to forward to the guest as argv/envp. Passed directly to
+  * the stack synthesizer.  `argv[argc]` must be NULL; `envp` must be
+  * NULL-terminated. */
+diff --git a/tawcroot/include/loader_stack.h b/tawcroot/include/loader_stack.h
+index 5875593..bbb8ecb 100644
+--- a/tawcroot/include/loader_stack.h
++++ b/tawcroot/include/loader_stack.h
+@@ -107,10 +107,14 @@ struct tawc_loader_stack_input {
+ 	uint64_t   at_flags;
+ };
+ 
++#define TAWC_LOADER_AUXV_MAX 32
++
+ struct tawc_loader_stack_out {
+ 	uintptr_t  sp;                 /* guest SP at _start; 16-byte aligned */
+ 	uintptr_t  data_lo;            /* low end of all written data */
+ 	uintptr_t  data_hi;            /* high end of all written data */
++	const struct tawc_loader_aux_entry *auxv;
++	size_t     auxv_size;
+ };
+ 
+ /* Write a SysV-ABI initial stack into the buffer
+diff --git a/tawcroot/src/loader_exec.c b/tawcroot/src/loader_exec.c
+index e9bc6a8..512737c 100644
+--- a/tawcroot/src/loader_exec.c
++++ b/tawcroot/src/loader_exec.c
+@@ -22,6 +22,7 @@
+ #include "raw_sys.h"
+ #include "rescue.h"
+ #include "supervisor.h"
++#include "tawc_string.h"
+ #include "tawc_uapi.h"
+ 
+ /* Linux uapi mmap flags / prot. Matches loader_map.h's TAWC_MM_* but
+@@ -50,6 +51,15 @@ static uint64_t  g_host_at_clktck        = 0;
+ static uint64_t  g_host_at_flags         = 0;
+ static size_t    g_host_page_size        = 4096;
+ 
++static struct tawc_loader_aux_entry g_guest_auxv[TAWC_LOADER_AUXV_MAX];
++static size_t g_guest_auxv_size;
++
++const void *tawcroot_loader_guest_auxv(size_t *size)
++{
++	*size = g_guest_auxv_size;
++	return g_guest_auxv;
++}
++
+ /* True iff `v` is a non-zero power of two. */
+ static int is_pow2(uint64_t v)
+ {
+@@ -443,6 +453,10 @@ void tawcroot_loader_exec(const struct tawc_loader_exec_args *args)
+ 	if (tawc_loader_build_stack(stack, STACK_SZ, &in, &so) != 0)
+ 		LOADER_FAIL(72);
+ 
++	/* Keep the exec-time vector independent of guest stack writes. */
++	memcpy(g_guest_auxv, so.auxv, so.auxv_size);
++	g_guest_auxv_size = so.auxv_size;
++
+ 	/* --- 5. Kernel-visible identity (comm + cmdline), then jump. ---
+ 	 * After build_stack: the rewrite clobbers the initial-stack argv
+ 	 * region, which is where eff_argv/guest_path point on the
+diff --git a/tawcroot/src/loader_stack.c b/tawcroot/src/loader_stack.c
+index e2c2d5d..7e46c9b 100644
+--- a/tawcroot/src/loader_stack.c
++++ b/tawcroot/src/loader_stack.c
+@@ -16,8 +16,6 @@
+  * guest thread's stack. */
+ TAWCROOT_FRAME_CAP_EXEMPT
+ 
+-#define MAX_AUXV     32       /* generous upper bound on entries we emit */
+-
+ /* Round a uintptr_t down to a power-of-two boundary. */
+ static inline uintptr_t align_down(uintptr_t v, uintptr_t a)
+ { return v & ~(a - 1); }
+@@ -31,7 +29,7 @@ size_t tawc_loader_stack_bytes(const struct tawc_loader_stack_input *in)
+ 	for (int i = 0; in->envp[i]; i++, ptrs++)
+ 		n += strlen(in->envp[i]) + 1;
+ 	return n + ptrs * sizeof(uintptr_t) +
+-	       MAX_AUXV * sizeof(struct tawc_loader_aux_entry) + 16;
++	       TAWC_LOADER_AUXV_MAX * sizeof(struct tawc_loader_aux_entry) + 16;
+ }
+ 
+ long tawc_loader_build_stack(void *region_low, size_t region_size,
+@@ -113,11 +111,11 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
+ 	 * last. Emit a fixed set: required entries first, optional
+ 	 * ones (CLKTCK, HWCAP, SYSINFO_EHDR) only if the caller
+ 	 * provided non-zero values. */
+-	struct tawc_loader_aux_entry aux[MAX_AUXV];
++	struct tawc_loader_aux_entry aux[TAWC_LOADER_AUXV_MAX];
+ 	unsigned na = 0;
+ 
+ 	#define AUX(t, v) do { \
+-		if (na >= MAX_AUXV - 1) return TAWC_ENOMEM; \
++		if (na >= TAWC_LOADER_AUXV_MAX - 1) return TAWC_ENOMEM; \
+ 		aux[na].a_type = (t); aux[na].a_val = (v); na++; \
+ 	} while (0)
+ 
+@@ -189,6 +187,8 @@ long tawc_loader_build_stack(void *region_low, size_t region_size,
+ 	w += sizeof(uint64_t);
+ 
+ 	/* auxv (already includes AT_NULL terminator) */
++	out->auxv = (const struct tawc_loader_aux_entry *)w;
++	out->auxv_size = aux_bytes;
+ 	for (unsigned i = 0; i < na; i++) {
+ 		*(uint64_t *)w = aux[i].a_type;
+ 		w += sizeof(uint64_t);
+diff --git a/tawcroot/src/syscalls_control.c b/tawcroot/src/syscalls_control.c
+index 7f887cc..0b80456 100644
+--- a/tawcroot/src/syscalls_control.c
++++ b/tawcroot/src/syscalls_control.c
+@@ -33,6 +33,7 @@
+ 
+ #include "dispatch.h"
+ #include "errno_neg.h"
++#include "loader_exec.h"
+ #include "raw_sys.h"
+ #include "sigalt.h"
+ #include "signal_shadow.h"
+@@ -46,6 +47,9 @@
+ #ifndef PR_SET_SECCOMP
+ # define PR_SET_SECCOMP 22
+ #endif
++#ifndef PR_GET_AUXV
++# define PR_GET_AUXV 0x41555856
++#endif
+ 
+ #ifndef SIGSYS
+ # define SIGSYS 31
+@@ -159,6 +163,16 @@ static long handle_prctl(const tawcroot_syscall_args *args, ucontext_t *uc)
+ {
+ 	(void)uc;
+ 	int op = (int)args->a;
++	if (op == PR_GET_AUXV) {
++		if (args->d || args->e) return TAWC_EINVAL;
++		size_t size;
++		const void *auxv = tawcroot_loader_guest_auxv(&size);
++		size_t len = (size_t)args->c;
++		if (len > size) len = size;
++		if (len && tawc_copy_to_guest((void *)(uintptr_t)args->b, auxv, len) < 0)
++			return TAWC_EFAULT;
++		return (long)size;
++	}
+ 	/* PR_SET_SECCOMP — same fake-accept as handle_seccomp above.
+ 	 * arg2 is the legacy mode numbering: 1 = strict, 2 = filter. */
+ 	if (op == PR_SET_SECCOMP) {

@@ -94,8 +94,10 @@ NDK_ACTUAL="$(basename "$ANDROID_NDK_HOME")"
 # ---------------------------------------------------------------------------
 # Upstream source: either a checkout the caller prepared, or a cached clone
 # pinned to PIN / --ref. We never vendor the tree into this repo.
+SOURCE_PIN="$(tr -d '[:space:]' < "$REPO_DIR/PIN")"
+APPLIED_PATCH=""
 if [ -z "$TAWC_DIR" ]; then
-    [ -n "$REF" ] || REF="$(tr -d '[:space:]' < "$REPO_DIR/PIN")"
+    [ -n "$REF" ] || REF="$SOURCE_PIN"
     [ -n "$REF" ] || die "PIN is empty and no --ref was given"
     if [ ! -d "$CACHE_DIR/.git" ]; then
         echo "==> cloning $UPSTREAM_URL -> ${CACHE_DIR#$REPO_DIR/}"
@@ -108,6 +110,11 @@ if [ -z "$TAWC_DIR" ]; then
     git -C "$CACHE_DIR" -c advice.detachedHead=false checkout --quiet --force "$REF" \
         || die "cannot check out '$REF' in the cached clone"
     TAWC_DIR="$CACHE_DIR"
+    if [ "$(git -C "$TAWC_DIR" rev-parse HEAD)" = "$SOURCE_PIN" ]; then
+        APPLIED_PATCH="patches/tawcroot-guest-auxv.patch"
+        git -C "$TAWC_DIR" apply --check "$REPO_DIR/$APPLIED_PATCH"
+        git -C "$TAWC_DIR" apply "$REPO_DIR/$APPLIED_PATCH"
+    fi
 else
     TAWC_DIR="$(cd "$TAWC_DIR" && pwd)" || die "--tawc-dir does not exist"
     [ -d "$TAWC_DIR/tawcroot/src" ] || die "$TAWC_DIR does not look like a tawc checkout"
@@ -193,6 +200,9 @@ PY
     echo "upstream:    $UPSTREAM_URL"
     echo "commit:      $REF"
     echo "committed:   $COMMIT_DATE"
+    if [ -n "$APPLIED_PATCH" ]; then
+        echo "patch:       $(cd "$REPO_DIR" && sha256sum "$APPLIED_PATCH")"
+    fi
     echo "ndk:         $NDK_ACTUAL (pinned: $NDK_PINNED)"
     echo "abis:        ${ABIS[*]}"
     echo "built:       $(date -u +%Y-%m-%dT%H:%M:%SZ)"
